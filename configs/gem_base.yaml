@@ -1,0 +1,54 @@
+# GEM base configuration (matches the paper's base config, c=64, 0.67B params)
+model:
+  image_channels: 1
+  prompt_channels: 5           # [value, indicator, spare, spare, spare]
+  out_channels: 1
+  base_width: 64
+  num_stages: 3
+  blocks_per_stage: 4
+
+# ---------- Self-supervised pretraining (Sec. 3.2) ----------
+pretrain:
+  input_size: [160, 160, 160]  # (D, H, W) cropped cubes
+  batch_size: 64               # per paper (8 x H20)
+  optimizer: adamw
+  lr: 0.001
+  betas: [0.9, 0.999]
+  iterations: 500000
+  mask_ratio: 0.80
+  mask_patch_size: 16
+
+# ---------- Structure-aware perceptual net (Sec. 3.3) ----------
+perceptual:
+  base_width: 24
+  num_classes: 3               # {bg, fault, geobody}
+  batch_size: 96               # per paper
+  optimizer: adamw
+  lr: 0.001
+  betas: [0.9, 0.999]
+  iterations: 300000
+
+# ---------- Adversarial fine-tuning (Sec. 3.4) ----------
+finetune:
+  # TTUR (Two Time-Scale Update Rule)
+  optimizer: adam
+  g_lr: 0.001
+  d_lr: 0.004
+  betas: [0.0, 0.9]
+  # Two-stage input sizes
+  stage1_iters: 300000
+  stage1_size: [128, 320, 400]  # (D, H, W) = (timeline, inline, crossline)
+  stage2_iters: 200000
+  stage2_size: [128, 512, 512]
+  batch_size: 8                # per paper
+  # Loss (Eq. 6): L = alpha*L1 + 0.01*L_SAP + L_adv + L_LPIPS
+  alpha_start: 30.0
+  alpha_end: 2.0
+  sap_weight: 0.01
+  lpips_slices_per_axis: 2
+
+# ---------- RGT iterative inference (Fig. C3) ----------
+rgt_infer:
+  max_iters: 4
+  n_new_prompts_per_iter: 4
+  stop_delta: 1.0e-3
