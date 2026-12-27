@@ -1,15 +1,16 @@
 """
-Iterative RGT estimation (Fig. C3 of the paper).
+Iterative RGT estimation (Fig. C3 & Appendix C of arXiv:2507.00419v4).
 
-Procedure (from Appendix C):
-    Step 1: Feed GEM an initial vertically-uniform RGT scale [0..1] placed
-            at the volume center as a pseudo-log prompt.
-    Step 2: GEM produces a preliminary RGT prediction Y1.
-    Step 3: Pick K new prompt columns (default K=4) at positions where the
-            predicted RGT deviates most from the initial linear scale
-            (or the running estimate) and re-inject them as prompts.
-    Step 4: Run inference again. Repeat until the deviation stabilizes or
-            a max iteration budget is reached.
+Exact Fig. C3 procedure:
+    Step 1: Feed GEM an initial vertically-uniform RGT scale linspace(0, 1, D)
+            placed at the volume center as a pseudo-log prompt.
+    Step 2: GEM produces a preliminary RGT prediction Y_1 (which typically has
+            a local pinch/misalignment around the artificial linear center).
+    Step 3: REPLACE the artificial initial center ramp with K new RGT scales
+            (paper default K=4) sampled from Y_1 at columns that deviate most
+            from the initial linear scale (excluding the center column itself).
+    Step 4: Run inference again to obtain the refined RGT volume Y_2 (healing
+            the center region). Repeat until convergence or `max_iters`.
 """
 from __future__ import annotations
 
@@ -29,13 +30,7 @@ class RGTIterConfig:
 
 
 class IterativeRGTEstimator:
-    """Wrap a trained GEM generator and run the iterative RGT scheme.
-
-    Args:
-        generator: a trained GEMGenerator whose head produces (B, 1, D, H, W)
-                   RGT values in [0, 1].
-        prompt_channels: must match generator.prompt_channels.
-    """
+    """Wrap a trained GEM generator and run the Fig. C3 iterative RGT scheme."""
 
     def __init__(self, generator, prompt_channels: int, cfg: Optional[RGTIterConfig] = None):
         self.G = generator
@@ -54,48 +49,58 @@ class IterativeRGTEstimator:
         self.G.eval()
         B, _, D, H, W = image.shape
         device = image.device
+        vch, ich = self.cfg.value_channel, self.cfg.indicator_channel
 
         # ---- Step 1: uniform initial prompt down the center column ----
         prompt = image.new_zeros(B, self.prompt_channels, D, H, W)
         ramp = torch.linspace(0.0, 1.0, D, device=device)
-        prompt[:, self.cfg.value_channel, :, H // 2, W // 2] = ramp
-        prompt[:, self.cfg.indicator_channel, :, H // 2, W // 2] = 1.0
+        ch, cw = H // 2, W // 2
+        prompt[:, vch, :, ch, cw] = ramp
+        prompt[:, ich, :, ch, cw] = 1.0
 
-        # Track "user-supplied" prompt positions (b, d, h, w) so we don't overwrite them.
-        used = torch.zeros(B, D, H, W, dtype=torch.bool, device=device)
-        used[:, :, H // 2, W // 2] = True
+        # Track columns already used so subsequent steps explore new locations
+        used_hw = torch.zeros(B, H, W, dtype=torch.bool, device=device)
+        used_hw[:, ch, cw] = True
 
         rgt_prev = None
+        rgt = None
+        linear = ramp.view(1, 1, D, 1, 1)
+
         for it in range(self.cfg.max_iters):
-            rgt = self.G(image, prompt)                                  # (B, 1, D, H, W)
-            rgt = rgt.clamp(0.0, 1.0)
+            rgt = self.G(image, prompt).clamp(0.0, 1.0)  # (B, 1, D, H, W)
 
             if rgt_prev is not None:
                 delta = (rgt - rgt_prev).abs().mean().item()
                 if delta < self.cfg.stop_delta:
                     return rgt
 
-            # ---- Step 3: add K new prompt columns where |rgt - linear| is highest ----
-            linear = ramp.view(1, 1, D, 1, 1).expand_as(rgt)
-            deviation = (rgt - linear).abs().mean(dim=2, keepdim=False)  # (B, 1, H, W)
+            if it == self.cfg.max_iters - 1:
+                break
 
-            # Zero out already-used columns
-            dev = deviation.squeeze(1).clone()
-            dev[used.any(dim=1)] = -1.0
+            # ---- Step 3: sample K columns with largest deviation from reference ----
+            ref = linear.expand_as(rgt) if it == 0 else rgt_prev
+            deviation = (rgt - ref).abs().mean(dim=2).squeeze(1)  # (B, H, W)
+            dev = deviation.clone()
+            dev[used_hw] = -1.0
 
-            k = self.cfg.n_new_prompts_per_iter
+            # Critical Fig. C3 detail: clear the artificial center linspace(0,1)
+            # prompt after Step 2 so Step 4 can heal the center misalignment.
+            if it == 0:
+                prompt.zero_()
+
+            k = min(self.cfg.n_new_prompts_per_iter, max(1, H * W - 1))
             for b in range(B):
                 flat = dev[b].view(-1)
                 top = torch.topk(flat, k=k).indices
                 hs = top // W
                 ws = top % W
                 for h, w in zip(hs.tolist(), ws.tolist()):
-                    used[b, :, h, w] = True
-                    # Use the *predicted* values along this column as the new prompt
+                    used_hw[b, h, w] = True
                     col = rgt[b, 0, :, h, w].detach()
-                    prompt[b, self.cfg.value_channel, :, h, w] = col
-                    prompt[b, self.cfg.indicator_channel, :, h, w] = 1.0
+                    prompt[b, vch, :, h, w] = col
+                    prompt[b, ich, :, h, w] = 1.0
 
             rgt_prev = rgt
 
+        assert rgt is not None
         return rgt

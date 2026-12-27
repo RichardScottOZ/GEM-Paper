@@ -1,0 +1,67 @@
+# GEM-Light configuration — 1/10x scale Fig. E7 model (~67M params)
+# Same exact Fig. E7 topology (branch ratio [1c, 4c, 8c], GN+SiLU, CBAM, skip decoder)
+# sized for single-GPU workstations and rapid experimentation.
+model:
+  preset: light
+  image_channels: 1
+  prompt_channels: 5           # [value, indicator, spare, spare, spare]
+  out_channels: 1
+  base_width: 32
+  branch_mults: [1, 4, 8]      # [32, 128, 256] at scales [1/4, 1/8, 1/16]
+  num_stages: 4                # 4 High-Resolution Modules (~67.5M params)
+  blocks_per_stage: 3
+  stem_width: 32
+  dec_mid_width: 48
+  dec_out_width: 16
+  use_checkpoint: false
+
+# ---------- Self-supervised pretraining (Sec. 3.2) ----------
+pretrain:
+  input_size: [128, 128, 128]  # smaller cube for single-GPU memory budget
+  batch_size: 8
+  optimizer: adamw
+  lr: 0.001
+  betas: [0.9, 0.999]
+  iterations: 100000
+  mask_ratio: 0.80
+  mask_patch_size: 16
+  use_checkpoint: false
+
+# ---------- Structure-aware perceptual net (Sec. 3.3) ----------
+perceptual:
+  preset: light
+  base_width: 16               # 17.02M params (proportional to GEM-Light)
+  branch_mults: [1, 4, 8]
+  num_stages: 4
+  blocks_per_stage: 3
+  num_classes: 4               # {0: bg, 1: fault, 2: channel, 3: karst}
+  input_size: [96, 128, 128]
+  batch_size: 8
+  optimizer: adamw
+  lr: 0.001
+  betas: [0.9, 0.999]
+  iterations: 50000
+  use_checkpoint: false
+
+# ---------- Adversarial fine-tuning (Sec. 3.4) ----------
+finetune:
+  optimizer: adam
+  g_lr: 0.001
+  d_lr: 0.004
+  betas: [0.0, 0.9]
+  stage1_iters: 60000
+  stage1_size: [96, 160, 160]  # (D, H, W)
+  stage2_iters: 40000
+  stage2_size: [128, 256, 256]
+  stage2_checkpoint: true
+  batch_size: 2
+  alpha_start: 30.0
+  alpha_end: 2.0
+  sap_weight: 0.01
+  lpips_slices_per_axis: 2
+
+# ---------- RGT iterative inference (Fig. C3) ----------
+rgt_infer:
+  max_iters: 4
+  n_new_prompts_per_iter: 4
+  stop_delta: 1.0e-3

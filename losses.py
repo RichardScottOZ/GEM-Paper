@@ -1,5 +1,5 @@
 """
-All losses for GEM.
+All losses for GEM (arXiv:2507.00419v4).
 
 Equations from the paper:
     Eq. 2  L_seg = 1 - Dice + CE       (segmentation, used by SAP-Net and SAP loss)
@@ -15,6 +15,7 @@ LPIPS is a 2D metric; per the paper we compute it by randomly sampling
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Optional
 
 import torch
@@ -29,17 +30,20 @@ class DiceCELoss3D(nn.Module):
     """Sum of multi-class Dice (over softmaxed probs) + Cross-Entropy.
 
     Args:
-        num_classes: C
+        num_classes: C (default 4: {bg, fault, channel, karst})
         eps:         numerical stability for Dice
         ce_weight:   optional class weights for CE
     """
 
-    def __init__(self, num_classes: int, eps: float = 1e-6,
-                 ce_weight: Optional[torch.Tensor] = None):
+    def __init__(
+        self,
+        num_classes: int = 4,
+        eps: float = 1e-6,
+        ce_weight: Optional[torch.Tensor] = None,
+    ):
         super().__init__()
         self.num_classes = num_classes
         self.eps = eps
-        self.register_buffer("ce_weight", ce_weight if ce_weight is not None else torch.tensor(0.0))
         self.ce = nn.CrossEntropyLoss(weight=ce_weight)
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -47,16 +51,14 @@ class DiceCELoss3D(nn.Module):
         logits: (B, C, D, H, W) unnormalized
         target: (B, D, H, W) integer class ids in [0, C-1]
         """
-        # CE part
         ce = self.ce(logits, target.long())
 
-        # Dice part
         probs = F.softmax(logits, dim=1)
         one_hot = F.one_hot(target.long(), num_classes=self.num_classes)   # (B, D, H, W, C)
         one_hot = one_hot.permute(0, 4, 1, 2, 3).float()                    # (B, C, D, H, W)
 
-        dims = (0, 2, 3, 4)  # sum over batch + spatial, keep class
-        num = 2 * (probs * one_hot).sum(dims) + self.eps
+        dims = (0, 2, 3, 4)  # batch-pooled soft Dice over spatial dims, keep class
+        num = 2.0 * (probs * one_hot).sum(dims) + self.eps
         den = probs.sum(dims) + one_hot.sum(dims) + self.eps
         dice = 1.0 - (num / den).mean()
 
@@ -64,14 +66,10 @@ class DiceCELoss3D(nn.Module):
 
 
 # --------------------------------------------------------------------------- #
-# Eqs. 3 & 4: Relativistic GAN losses (LSGAN-style with relativistic average)
+# Eqs. 3 & 4: Relativistic GAN losses (RaLSGAN)
 # --------------------------------------------------------------------------- #
 class RelativisticGANLosses:
-    """Least-squares relativistic average GAN losses from Eqs. (3)-(4).
-
-    We keep this as a callable helper rather than a nn.Module because it holds
-    no state.
-    """
+    """Least-squares relativistic average GAN losses from Eqs. (3)-(4)."""
 
     @staticmethod
     def discriminator(c_real: torch.Tensor, c_fake: torch.Tensor) -> torch.Tensor:
@@ -99,14 +97,14 @@ class SAPLoss(nn.Module):
     """L_SAP = L_seg(F_perc(Y_hat_dense), S)
 
     Notes:
-      - The perceptual network F_perc is the frozen structure-aware net.
-      - S is the structural label (integer class map with 3 classes:
-        {fault, channel, karst}), sampled with the training example.
+      - F_perc is the frozen structure-aware perceptual net trained across
+        {seismic, property, RGT} volumes.
+      - S is the integer structural label map ({bg, fault, channel, karst}).
       - Only applies to *dense* outputs (property/RGT). For sparse outputs
-        (masks) we simply skip this term at the call-site.
+        (masks), pass `is_dense=False` in GEMGeneratorLoss.
     """
 
-    def __init__(self, perceptual_net: nn.Module, num_classes: int = 3):
+    def __init__(self, perceptual_net: nn.Module, num_classes: int = 4):
         super().__init__()
         self.perc = perceptual_net
         self.perc.eval()
@@ -128,10 +126,6 @@ class SliceLPIPSLoss(nn.Module):
     Paper: "a set of two-dimensional slices is randomly extracted along the
     three orthogonal directions of the output volume for the computation of
     LPIPS (Alex) loss."
-
-    Args:
-        n_slices_per_axis: how many random slices to sample per axis.
-        net: 'alex' (paper), 'vgg', or 'squeeze' — expects `lpips` package.
     """
 
     def __init__(self, n_slices_per_axis: int = 2, net: str = "alex"):
@@ -139,6 +133,7 @@ class SliceLPIPSLoss(nn.Module):
         self.n = n_slices_per_axis
         self._lpips = None
         self._net_name = net
+        self._warned_fallback = False
 
     def _lazy_init(self, device: torch.device) -> None:
         if self._lpips is None:
@@ -148,8 +143,15 @@ class SliceLPIPSLoss(nn.Module):
                 for p in self._lpips.parameters():
                     p.requires_grad_(False)
             except ImportError:
-                # Fallback: use plain L1 in the feature space of a shallow conv
-                # so the training loop still runs without the `lpips` dep.
+                if not self._warned_fallback:
+                    warnings.warn(
+                        "Package `lpips` is not installed; SliceLPIPSLoss is falling back "
+                        "to an untrained 2-layer Conv2d feature L1 proxy. Install `lpips` "
+                        "(`pip install lpips`) for real paper-faithful training.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    self._warned_fallback = True
                 self._lpips = nn.Sequential(
                     nn.Conv2d(3, 16, 3, padding=1),
                     nn.ReLU(inplace=True),
@@ -159,38 +161,49 @@ class SliceLPIPSLoss(nn.Module):
                     p.requires_grad_(False)
 
     @staticmethod
-    def _to_3c(x2d: torch.Tensor) -> torch.Tensor:
-        # LPIPS expects (B, 3, H, W) in [-1, 1]. Our volumes are 1-channel.
-        # Repeat channel and clamp/rescale to [-1, 1].
-        x = x2d.clamp(-1.0, 1.0)
-        if x.shape[1] == 1:
-            x = x.repeat(1, 3, 1, 1)
-        return x
+    def _rescale_pair_to_3c(a2d: torch.Tensor, b2d: torch.Tensor):
+        """Jointly rescale a (y_hat, y_true) slice pair to [-1, 1] using y_true's range
+        and expand 1-channel to 3-channel RGB for LPIPS without zero-gradient clipping."""
+        # Use target min/max per sample so gradients flow cleanly through y_hat
+        b_min = b2d.amin(dim=(1, 2, 3), keepdim=True)
+        b_max = b2d.amax(dim=(1, 2, 3), keepdim=True)
+        scale = (b_max - b_min).clamp_min(1e-5)
+
+        a_norm = 2.0 * (a2d - b_min) / scale - 1.0
+        b_norm = 2.0 * (b2d - b_min) / scale - 1.0
+        # Soft-bound extreme outliers far outside target range without clipping normal values
+        a_norm = a_norm.clamp(-2.0, 2.0)
+
+        if a_norm.shape[1] == 1:
+            a_norm = a_norm.repeat(1, 3, 1, 1)
+            b_norm = b_norm.repeat(1, 3, 1, 1)
+
+        # AlexNet LPIPS requires spatial dims >= 32 (guard tiny smoke-test volumes)
+        h, w = a_norm.shape[2], a_norm.shape[3]
+        if h < 32 or w < 32:
+            target = (max(h, 32), max(w, 32))
+            a_norm = F.interpolate(a_norm, size=target, mode="bilinear", align_corners=False)
+            b_norm = F.interpolate(b_norm, size=target, mode="bilinear", align_corners=False)
+        return a_norm, b_norm
 
     def forward(self, y_hat: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
         assert y_hat.dim() == 5 and y_hat.shape[1] == 1, "SliceLPIPS expects (B,1,D,H,W)"
         self._lazy_init(y_hat.device)
 
-        B, _, D, H, W = y_hat.shape
+        _, _, D, H, W = y_hat.shape
         loss = y_hat.new_zeros(())
 
-        # Sample n random indices per axis (axis 2=D, 3=H, 4=W)
         for axis, size in enumerate([D, H, W], start=2):
             idxs = torch.randint(0, size, (self.n,), device=y_hat.device)
             for i in idxs.tolist():
                 if axis == 2:
-                    a = y_hat[:, :, i, :, :]
-                    b = y_true[:, :, i, :, :]
+                    a, b = y_hat[:, :, i, :, :], y_true[:, :, i, :, :]
                 elif axis == 3:
-                    a = y_hat[:, :, :, i, :]
-                    b = y_true[:, :, :, i, :]
+                    a, b = y_hat[:, :, :, i, :], y_true[:, :, :, i, :]
                 else:
-                    a = y_hat[:, :, :, :, i]
-                    b = y_true[:, :, :, :, i]
-                a3 = self._to_3c(a)
-                b3 = self._to_3c(b)
+                    a, b = y_hat[:, :, :, :, i], y_true[:, :, :, :, i]
+                a3, b3 = self._rescale_pair_to_3c(a, b)
                 if isinstance(self._lpips, nn.Sequential):
-                    # Fallback path
                     loss = loss + F.l1_loss(self._lpips(a3), self._lpips(b3))
                 else:
                     loss = loss + self._lpips(a3, b3).mean()
@@ -215,7 +228,8 @@ def cosine_alpha(step: int, total_steps: int, start: float = 30.0, end: float = 
 class GEMGeneratorLoss(nn.Module):
     """L_GEM = alpha * L1 + 0.01 * L_SAP + L_adv + L_LPIPS
 
-    The SAP term is skipped for sparse targets (masks) — pass ``is_dense=False``.
+    Per Fig. 1c, SAP and LPIPS are applied to dense outputs (RGT / property)
+    and skipped for sparse mask outputs (`is_dense=False`).
     """
 
     def __init__(
@@ -248,7 +262,7 @@ class GEMGeneratorLoss(nn.Module):
             sap = self.sap(y_hat, struct_label)
 
         lpips_val = y_hat.new_zeros(())
-        if self.lpips is not None and y_hat.shape[1] == 1:
+        if is_dense and self.lpips is not None and y_hat.shape[1] == 1:
             lpips_val = self.lpips(y_hat, y_true)
 
         total = alpha * l1 + self.sap_weight * sap + adv + lpips_val

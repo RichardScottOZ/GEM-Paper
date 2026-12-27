@@ -1,11 +1,18 @@
-# GEM base configuration (matches the paper's base config, c=64, 0.67B params)
+# GEM-Base configuration — faithful Paper Fig. E7 base model (~0.67B params)
+# arXiv:2507.00419v4 (c=64, widths [64, 256, 512], 8 HR modules x 4 ResBlocks)
 model:
+  preset: base
   image_channels: 1
   prompt_channels: 5           # [value, indicator, spare, spare, spare]
   out_channels: 1
   base_width: 64
-  num_stages: 3
+  branch_mults: [1, 4, 8]      # [64, 256, 512] at scales [1/4, 1/8, 1/16]
+  num_stages: 8                # 8 High-Resolution Modules (Fig. E7)
   blocks_per_stage: 4
+  stem_width: 32
+  dec_mid_width: 48
+  dec_out_width: 16
+  use_checkpoint: false        # enabled automatically in finetune stage 2
 
 # ---------- Self-supervised pretraining (Sec. 3.2) ----------
 pretrain:
@@ -17,16 +24,23 @@ pretrain:
   iterations: 500000
   mask_ratio: 0.80
   mask_patch_size: 16
+  use_checkpoint: false
 
 # ---------- Structure-aware perceptual net (Sec. 3.3) ----------
 perceptual:
-  base_width: 24
-  num_classes: 3               # {bg, fault, geobody}
+  preset: base
+  base_width: 24               # 94.81M params (identical to Fig. E7, c=24)
+  branch_mults: [1, 4, 8]
+  num_stages: 8
+  blocks_per_stage: 4
+  num_classes: 4               # {0: bg, 1: fault, 2: channel, 3: karst}
+  input_size: [128, 160, 160]
   batch_size: 96               # per paper
   optimizer: adamw
   lr: 0.001
   betas: [0.9, 0.999]
   iterations: 300000
+  use_checkpoint: false
 
 # ---------- Adversarial fine-tuning (Sec. 3.4) ----------
 finetune:
@@ -40,7 +54,8 @@ finetune:
   stage1_size: [128, 320, 400]  # (D, H, W) = (timeline, inline, crossline)
   stage2_iters: 200000
   stage2_size: [128, 512, 512]
-  batch_size: 8                # per paper
+  stage2_checkpoint: true       # PyTorch gradient checkpointing in stage 2
+  batch_size: 8                 # per paper (8 x H20)
   # Loss (Eq. 6): L = alpha*L1 + 0.01*L_SAP + L_adv + L_LPIPS
   alpha_start: 30.0
   alpha_end: 2.0
