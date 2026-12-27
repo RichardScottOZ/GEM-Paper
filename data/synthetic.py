@@ -1,29 +1,30 @@
 """
-Synthetic dataset stub for GEM finetuning & SAP-Net training (Fig. B2).
+Synthetic dataset stub for GEM unified multi-task fine-tuning & SAP-Net training (Fig. B2).
 
-The paper generates 1000 synthetic 512^3 volumes with jointly-aligned
-labels for property, RGT, horizons, faults, and geobodies via forward
-modeling. This module provides:
+Paper (Appendix B & Fig. B2):
+    Generates jointly-aligned 3D synthetic volumes containing:
+      - seismic image (a)
+      - physical property volume (b, impedance-like, normalized to [0, 1])
+      - relative geological time / RGT volume (c, in [0, 1])
+      - instance labels for horizons (d), faults (e), and geobodies (f: channels & karst)
 
-  1. `SyntheticGEMDataset` returning:
-         {
-            "image"       : (1, D, H, W)  seismic
-            "rgt"         : (1, D, H, W)  relative geological time in [0, 1]
-            "prop"        : (1, D, H, W)  physical property (impedance-like)
-            "y"           : (1, D, H, W)  task-specific target
-            "task"        : str           one of {'fault','channel','karst','rgt','prop'}
-            "struct_label": (D, H, W)     int64 class map ({0:bg, 1:fault, 2:channel, 3:karst})
-         }
+`SyntheticGEMDataset` supports:
+    - `task="mixed"` (default, Paper Sec. 3.4 unified foundation-model mode):
+      randomly samples a task per item from {fault, horizon, channel, karst, rgt, prop}.
+      For structural/geobody tasks it samples an individual instance (or small subset)
+      as a binary target with `is_dense=False`; for dense tasks (rgt, prop) it returns
+      the full continuous [0, 1] volume with `is_dense=True`.
+    - Single-task modes (`fault`, `horizon`, `channel`, `karst`, `rgt`, `prop`) for
+      focused ablations or evaluation.
 
-  2. `ProceduralSyntheticVolume`: fast vectorized numpy placeholder generator
-     with worker-safe per-process RNG seeding so DataLoader(num_workers > 0)
-     never generates duplicate volumes across workers.
+Uses worker-safe lazy RNG initialization so `DataLoader(num_workers > 0)` and
+`DistributedSampler` never produce duplicate synthetic volumes across workers/ranks.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -31,20 +32,21 @@ from torch.utils.data import Dataset, get_worker_info
 
 
 # --------------------------------------------------------------------------- #
-# Procedural placeholder volume
+# Procedural placeholder volume with instance-level labels (Fig. B2)
 # --------------------------------------------------------------------------- #
 @dataclass
 class ProceduralConfig:
     shape: Tuple[int, int, int] = (128, 160, 160)  # (D, H, W)
     n_faults: int = 3
+    n_horizons: int = 5
+    n_channels: int = 2
+    n_karst: int = 2
     dip_amp: float = 6.0
-    n_channels: int = 1
-    n_karst: int = 1
     noise: float = 0.05
 
 
 class ProceduralSyntheticVolume:
-    """Vectorized numpy generator producing (seismic, rgt, prop, fault, channel, karst)."""
+    """Vectorized numpy generator producing aligned seismic, dense, and instance volumes."""
 
     def __init__(self, cfg: Optional[ProceduralConfig] = None, seed: Optional[int] = None):
         self.cfg = cfg or ProceduralConfig()
@@ -55,8 +57,10 @@ class ProceduralSyntheticVolume:
         z = np.linspace(0.0, 1.0, D, dtype=np.float32)[:, None, None]
         yy = np.linspace(0, 2 * math.pi, H, dtype=np.float32)[None, :, None]
         xx = np.linspace(0, 2 * math.pi, W, dtype=np.float32)[None, None, :]
+        p1 = float(self.rng.uniform(0.0, 2 * math.pi))
+        p2 = float(self.rng.uniform(0.0, 2 * math.pi))
         fold = (
-            0.02 * np.sin(2 * yy) * np.cos(3 * xx)
+            0.025 * np.sin(2 * yy + p1) * np.cos(3 * xx + p2)
             + 0.015 * np.sin(3 * yy + 1.0) * np.cos(2 * xx + 0.5)
         )
         rgt = np.clip(z + fold, 0.0, 1.0)
@@ -64,50 +68,64 @@ class ProceduralSyntheticVolume:
 
     def _apply_faults(self, rgt: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         D, H, W = self.cfg.shape
-        fault_mask = np.zeros(self.cfg.shape, dtype=np.uint8)
-        Hh, Ww = np.meshgrid(np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing="ij")
+        fault_inst = np.zeros(self.cfg.shape, dtype=np.int32)
+        Hh, Ww = np.meshgrid(
+            np.arange(H, dtype=np.float32),
+            np.arange(W, dtype=np.float32),
+            indexing="ij",
+        )
         dd = np.arange(D, dtype=np.float32)[:, None, None]
 
-        for _ in range(self.cfg.n_faults):
-            h0 = float(self.rng.integers(max(1, H // 4), max(2, 3 * H // 4)))
-            w0 = float(self.rng.integers(max(1, W // 4), max(2, 3 * W // 4)))
+        for fid in range(1, self.cfg.n_faults + 1):
+            h0 = float(self.rng.integers(max(1, H // 5), max(2, 4 * H // 5)))
+            w0 = float(self.rng.integers(max(1, W // 5), max(2, 4 * W // 5)))
             nh, nw = self.rng.normal(size=2)
             n = math.hypot(nh, nw) + 1e-6
             nh, nw = nh / n, nw / n
-            dip = float(self.rng.uniform(-0.15, 0.15))
+            dip = float(self.rng.uniform(-0.18, 0.18))
             throw = float(self.rng.uniform(0.02, 0.08))
 
-            # Vectorized signed distance across all (D, H, W)
             sd = (nh * (Hh - h0) + nw * (Ww - w0))[None, :, :] + dip * (dd - D * 0.5)
             rgt += throw * (sd > 0)
-            fault_mask[np.abs(sd) < 1.0] = 1
+            fault_inst[np.abs(sd) < 1.0] = fid
 
         np.clip(rgt, 0.0, 1.0, out=rgt)
-        return rgt, fault_mask
+        return rgt, fault_inst
 
-    def _channel_geobody(self) -> np.ndarray:
+    def _horizon_instances(self, rgt: np.ndarray) -> np.ndarray:
+        """Extract discrete isochronous horizon surfaces directly from RGT."""
+        D = rgt.shape[0]
+        horizon_inst = np.zeros(self.cfg.shape, dtype=np.int32)
+        half_band = max(0.6 / max(D, 1), 0.012)
+        levels = np.linspace(0.15, 0.85, self.cfg.n_horizons)
+        for hid, lvl in enumerate(levels, start=1):
+            jitter = float(self.rng.uniform(-0.03, 0.03))
+            mask = np.abs(rgt - (lvl + jitter)) <= half_band
+            horizon_inst[mask] = hid
+        return horizon_inst
+
+    def _channel_geobodies(self) -> np.ndarray:
         D, H, W = self.cfg.shape
-        m = np.zeros(self.cfg.shape, dtype=np.uint8)
-        for _ in range(self.cfg.n_channels):
-            d0 = int(self.rng.integers(max(1, D // 4), max(2, 3 * D // 4)))
+        inst = np.zeros(self.cfg.shape, dtype=np.int32)
+        for cid in range(1, self.cfg.n_channels + 1):
+            d0 = int(self.rng.integers(max(1, D // 5), max(2, 4 * D // 5)))
             xs = np.arange(W)
-            hs = (
-                H / 2
-                + min(12.0, H / 4) * np.sin(2 * math.pi * xs / max(1, W // 3))
-                + self.rng.integers(-max(1, H // 16), max(2, H // 16))
-            ).astype(int)
+            base_h = float(self.rng.uniform(0.25 * H, 0.75 * H))
+            amp = min(10.0, 0.2 * H)
+            phase = float(self.rng.uniform(0, 2 * math.pi))
+            hs = (base_h + amp * np.sin(2 * math.pi * xs / max(2, W // 2) + phase)).astype(int)
             hs = np.clip(hs, 1, max(1, H - 2))
             for w, h in zip(xs, hs):
                 d_lo, d_hi = max(0, d0 - 1), min(D, d0 + 2)
                 h_lo, h_hi = max(0, h - 1), min(H, h + 2)
-                m[d_lo:d_hi, h_lo:h_hi, w] = 1
-        return m
+                inst[d_lo:d_hi, h_lo:h_hi, w] = cid
+        return inst
 
-    def _karst_geobody(self) -> np.ndarray:
+    def _karst_geobodies(self) -> np.ndarray:
         D, H, W = self.cfg.shape
-        m = np.zeros(self.cfg.shape, dtype=np.uint8)
+        inst = np.zeros(self.cfg.shape, dtype=np.int32)
         max_r = max(3, min(8, D // 3, H // 3, W // 3))
-        for _ in range(self.cfg.n_karst):
+        for kid in range(1, self.cfg.n_karst + 1):
             r = int(self.rng.integers(2, max(3, max_r)))
             cd = int(self.rng.integers(r, max(r + 1, D - r)))
             ch = int(self.rng.integers(r, max(r + 1, H - r)))
@@ -119,13 +137,17 @@ class ProceduralSyntheticVolume:
                 np.arange(z0, z1), np.arange(y0, y1), np.arange(x0, x1), indexing="ij"
             )
             ball = ((zz - cd) ** 2 + (yy - ch) ** 2 + (xx - cw) ** 2) < r ** 2
-            m[z0:z1, y0:y1, x0:x1][ball] = 1
-        return m
+            inst[z0:z1, y0:y1, x0:x1][ball] = kid
+        return inst
 
     def _property(self, rgt: np.ndarray) -> np.ndarray:
-        base = 0.4 + 0.6 * rgt
-        layers = 0.05 * np.sin(20 * math.pi * rgt)
-        return (base + layers).astype(np.float32)
+        """Continuous physical property (impedance-like) normalized cleanly to [0, 1]."""
+        freq = float(self.rng.uniform(14.0, 26.0))
+        phase = float(self.rng.uniform(0.0, 2.0 * math.pi))
+        raw = 0.4 + 0.6 * rgt + 0.06 * np.sin(freq * math.pi * rgt + phase)
+        lo, hi = float(raw.min()), float(raw.max())
+        norm = (raw - lo) / max(hi - lo, 1e-6)
+        return norm.astype(np.float32)
 
     def _seismic_from_property(self, prop: np.ndarray) -> np.ndarray:
         D = prop.shape[0]
@@ -145,50 +167,79 @@ class ProceduralSyntheticVolume:
 
     def sample(self) -> Dict[str, np.ndarray]:
         rgt = self._layered_rgt()
-        rgt, fault_mask = self._apply_faults(rgt)
-        channel = self._channel_geobody()
-        karst = self._karst_geobody()
+        rgt, fault_inst = self._apply_faults(rgt)
+        horizon_inst = self._horizon_instances(rgt)
+        channel_inst = self._channel_geobodies()
+        karst_inst = self._karst_geobodies()
         prop = self._property(rgt)
         seismic = self._seismic_from_property(prop)
 
-        # 4-class structural label: {0: bg, 1: fault, 2: channel, 3: karst}
+        fault_bin = (fault_inst > 0).astype(np.uint8)
+        horizon_bin = (horizon_inst > 0).astype(np.uint8)
+        channel_bin = (channel_inst > 0).astype(np.uint8)
+        karst_bin = (karst_inst > 0).astype(np.uint8)
+
+        # 4-class structural label for SAP-Net: {0: bg, 1: fault, 2: channel, 3: karst}
         struct4 = np.zeros(self.cfg.shape, dtype=np.int64)
-        struct4[karst > 0] = 3
-        struct4[channel > 0] = 2
-        struct4[fault_mask > 0] = 1
+        struct4[karst_bin > 0] = 3
+        struct4[channel_bin > 0] = 2
+        struct4[fault_bin > 0] = 1
+
         return {
             "seismic": seismic,
             "rgt": rgt,
             "prop": prop,
-            "fault": fault_mask,
-            "channel": channel,
-            "karst": karst,
+            "fault": fault_bin,
+            "horizon": horizon_bin,
+            "channel": channel_bin,
+            "karst": karst_bin,
+            "fault_inst": fault_inst,
+            "horizon_inst": horizon_inst,
+            "channel_inst": channel_inst,
+            "karst_inst": karst_inst,
             "struct4": struct4,
         }
 
 
 # --------------------------------------------------------------------------- #
-# Torch Dataset wrapper
+# Torch Dataset wrapper supporting unified multi-task + instance sampling
 # --------------------------------------------------------------------------- #
 class SyntheticGEMDataset(Dataset):
-    """Worker-safe synthetic dataset built from ProceduralSyntheticVolume."""
+    """Worker-safe synthetic dataset for unified multi-task or single-task training.
 
-    TASKS = ("fault", "channel", "karst", "rgt", "prop")
+    Args:
+        n_samples: virtual epoch length.
+        task: "mixed" (unified foundation-model mode sampling across all tasks)
+              or a specific task in {'fault','horizon','channel','karst','rgt','prop'}.
+        shape: (D, H, W) volume dimensions.
+        instance_level: when True, sparse tasks pick a specific target instance ID
+              (e.g., one fault plane or one geobody) 75% of the time and a multi-
+              instance / full union 25% of the time, enabling zero-shot instance
+              segmentation as in Figs. 2–3 of the paper.
+        return_struct_label: include SAP-Net structural label map.
+        num_struct_classes: 4 ({bg, fault, channel, karst}) or 3 ({bg, fault, geobody}).
+    """
+
+    SINGLE_TASKS = ("fault", "horizon", "channel", "karst", "rgt", "prop")
+    DENSE_TASKS = ("rgt", "prop")
+    TASKS = ("mixed",) + SINGLE_TASKS
 
     def __init__(
         self,
         n_samples: int = 32,
-        task: str = "rgt",
-        shape=(128, 160, 160),
+        task: str = "mixed",
+        shape: Sequence[int] = (128, 160, 160),
+        instance_level: bool = True,
         return_struct_label: bool = True,
         num_struct_classes: int = 4,
         seed: Optional[int] = None,
     ):
-        assert task in self.TASKS
+        assert task in self.TASKS, f"Unknown task '{task}'. Choose from {self.TASKS}"
         assert num_struct_classes in (3, 4)
         self.n = n_samples
         self.task = task
         self.shape = tuple(shape)
+        self.instance_level = instance_level
         self.return_struct = return_struct_label
         self.num_struct_classes = num_struct_classes
         self.base_seed = seed
@@ -196,7 +247,6 @@ class SyntheticGEMDataset(Dataset):
         self._worker_id: Optional[int] = None
 
     def _get_generator(self) -> ProceduralSyntheticVolume:
-        """Lazily initialize an independent RNG per DataLoader worker."""
         info = get_worker_info()
         wid = info.id if info is not None else -1
         if self._worker_gen is None or self._worker_id != wid:
@@ -212,34 +262,54 @@ class SyntheticGEMDataset(Dataset):
             self._worker_id = wid
         return self._worker_gen
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.n
 
     def _format_struct(self, struct4: np.ndarray) -> np.ndarray:
         if self.num_struct_classes == 4:
             return struct4
         out = struct4.copy()
-        out[out == 3] = 2  # collapse karst + channel -> geobody
+        out[out == 3] = 2
         return out
 
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        s = self._get_generator().sample()
-        x = torch.from_numpy(s["seismic"]).unsqueeze(0)  # (1, D, H, W)
+    def _select_target(self, s: Dict[str, np.ndarray], task_name: str, rng: np.random.Generator) -> np.ndarray:
+        if task_name in self.DENSE_TASKS:
+            return s[task_name].astype(np.float32)
+
+        inst_key = f"{task_name}_inst"
+        inst_vol = s[inst_key]
+        if self.instance_level:
+            ids = np.unique(inst_vol)
+            ids = ids[ids > 0]
+            if len(ids) > 0:
+                # 75% single-instance target, 25% union of all instances
+                if float(rng.random()) < 0.75:
+                    chosen = int(rng.choice(ids))
+                    return (inst_vol == chosen).astype(np.float32)
+        return (inst_vol > 0).astype(np.float32)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        gen = self._get_generator()
+        s = gen.sample()
+        active_task = (
+            str(gen.rng.choice(self.SINGLE_TASKS))
+            if self.task == "mixed"
+            else self.task
+        )
+
+        x = torch.from_numpy(s["seismic"]).unsqueeze(0)        # (1, D, H, W)
         rgt = torch.from_numpy(s["rgt"]).unsqueeze(0).float()
         prop = torch.from_numpy(s["prop"]).unsqueeze(0).float()
-        y_map = {
-            "fault": torch.from_numpy(s["fault"]).unsqueeze(0).float(),
-            "channel": torch.from_numpy(s["channel"]).unsqueeze(0).float(),
-            "karst": torch.from_numpy(s["karst"]).unsqueeze(0).float(),
-            "rgt": rgt,
-            "prop": prop,
-        }
+        y_np = self._select_target(s, active_task, gen.rng)
+        y = torch.from_numpy(y_np).unsqueeze(0).float()
+
         out: Dict[str, Any] = {
             "image": x,
             "rgt": rgt,
             "prop": prop,
-            "y": y_map[self.task],
-            "task": self.task,
+            "y": y,
+            "task": active_task,
+            "is_dense": torch.tensor(active_task in self.DENSE_TASKS, dtype=torch.bool),
         }
         if self.return_struct:
             out["struct_label"] = torch.from_numpy(self._format_struct(s["struct4"]))

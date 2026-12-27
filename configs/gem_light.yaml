@@ -4,11 +4,11 @@
 model:
   preset: light
   image_channels: 1
-  prompt_channels: 5           # [value, indicator, spare, spare, spare]
+  prompt_channels: 5           # [value, indicator, pos_mask, neg_mask, dense_flag]
   out_channels: 1
   base_width: 32
   branch_mults: [1, 4, 8]      # [32, 128, 256] at scales [1/4, 1/8, 1/16]
-  num_stages: 4                # 4 High-Resolution Modules (~67.5M params)
+  num_stages: 4                # 4 High-Resolution Modules (67.53M params)
   blocks_per_stage: 3
   stem_width: 32
   dec_mid_width: 48
@@ -25,6 +25,7 @@ pretrain:
   iterations: 100000
   mask_ratio: 0.80
   mask_patch_size: 16
+  amp: bf16
   use_checkpoint: false
 
 # ---------- Structure-aware perceptual net (Sec. 3.3) ----------
@@ -41,10 +42,12 @@ perceptual:
   lr: 0.001
   betas: [0.9, 0.999]
   iterations: 50000
+  amp: bf16
   use_checkpoint: false
 
 # ---------- Adversarial fine-tuning (Sec. 3.4) ----------
 finetune:
+  task: mixed                  # unified multi-task + instance prompting
   optimizer: adam
   g_lr: 0.001
   d_lr: 0.004
@@ -55,6 +58,7 @@ finetune:
   stage2_size: [128, 256, 256]
   stage2_checkpoint: true
   batch_size: 2
+  amp: bf16
   alpha_start: 30.0
   alpha_end: 2.0
   sap_weight: 0.01

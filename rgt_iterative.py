@@ -27,6 +27,7 @@ class RGTIterConfig:
     stop_delta: float = 1e-3
     value_channel: int = 0
     indicator_channel: int = 1
+    dense_channel: int = 4
 
 
 class IterativeRGTEstimator:
@@ -36,6 +37,13 @@ class IterativeRGTEstimator:
         self.G = generator
         self.prompt_channels = prompt_channels
         self.cfg = cfg or RGTIterConfig()
+
+    def _set_col(self, prompt: torch.Tensor, b: int, h: int, w: int, col: torch.Tensor) -> None:
+        c = self.cfg
+        prompt[b, c.value_channel, :, h, w] = col
+        prompt[b, c.indicator_channel, :, h, w] = 1.0
+        if c.dense_channel < prompt.shape[1]:
+            prompt[b, c.dense_channel, :, h, w] = 1.0
 
     @torch.no_grad()
     def __call__(self, image: torch.Tensor) -> torch.Tensor:
@@ -49,16 +57,14 @@ class IterativeRGTEstimator:
         self.G.eval()
         B, _, D, H, W = image.shape
         device = image.device
-        vch, ich = self.cfg.value_channel, self.cfg.indicator_channel
 
         # ---- Step 1: uniform initial prompt down the center column ----
         prompt = image.new_zeros(B, self.prompt_channels, D, H, W)
         ramp = torch.linspace(0.0, 1.0, D, device=device)
         ch, cw = H // 2, W // 2
-        prompt[:, vch, :, ch, cw] = ramp
-        prompt[:, ich, :, ch, cw] = 1.0
+        for b in range(B):
+            self._set_col(prompt, b, ch, cw, ramp)
 
-        # Track columns already used so subsequent steps explore new locations
         used_hw = torch.zeros(B, H, W, dtype=torch.bool, device=device)
         used_hw[:, ch, cw] = True
 
@@ -83,8 +89,7 @@ class IterativeRGTEstimator:
             dev = deviation.clone()
             dev[used_hw] = -1.0
 
-            # Critical Fig. C3 detail: clear the artificial center linspace(0,1)
-            # prompt after Step 2 so Step 4 can heal the center misalignment.
+            # Replace the artificial center linspace(0,1) prompt after Step 2 (Fig. C3)
             if it == 0:
                 prompt.zero_()
 
@@ -97,8 +102,7 @@ class IterativeRGTEstimator:
                 for h, w in zip(hs.tolist(), ws.tolist()):
                     used_hw[b, h, w] = True
                     col = rgt[b, 0, :, h, w].detach()
-                    prompt[b, vch, :, h, w] = col
-                    prompt[b, ich, :, h, w] = 1.0
+                    self._set_col(prompt, b, h, w, col)
 
             rgt_prev = rgt
 
